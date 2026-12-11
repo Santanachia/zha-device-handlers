@@ -9,11 +9,13 @@ from typing import Any, Final
 
 from zigpy.profiles import zha
 import zigpy.types as t
-from zigpy.zcl import foundation
+from zigpy.zcl import ClusterType, foundation
 from zigpy.zcl.clusters.general import Basic, Identify, Ota, Time
 from zigpy.zcl.clusters.hvac import Thermostat
-from zigpy.zcl.foundation import ZCLAttributeDef
+from zigpy.zcl.foundation import BaseAttributeDefs, ZCLAttributeDef
 
+from zhaquirks import LocalDataCluster
+from zhaquirks.builder import PERCENTAGE, QuirkBuilder, SensorStateClass
 from zhaquirks.clusters import CustomCluster
 from zhaquirks.const import (
     DEVICE_TYPE,
@@ -22,7 +24,9 @@ from zhaquirks.const import (
     MODELS_INFO,
     OUTPUT_CLUSTERS,
     PROFILE_ID,
+    BatterySize,
 )
+from zhaquirks.device import BaseCustomDevice, CustomZigpyDevice
 from zhaquirks.xiaomi import (
     LUMI,
     XiaomiAqaraE1Cluster,
@@ -141,7 +145,17 @@ class ThermostatCluster(CustomCluster, Thermostat):
         # write remaining attributes to thermostat cluster
         if remaining_attributes:
             result += await super().write_attributes(remaining_attributes, **kwargs)
+        valve_cluster = getattr(self.endpoint, "aqara_valve_position", None)
+        if valve_cluster is not None:
+            valve_cluster.recalculate()
         return result
+
+    def _update_attribute(self, attrid, value):
+        super()._update_attribute(attrid, value)
+        if attrid != Thermostat.AttributeDefs.running_state.id:
+            valve_cluster = getattr(self.endpoint, "aqara_valve_position", None)
+            if valve_cluster is not None:
+                valve_cluster.recalculate()
 
 
 class ScheduleEvent:
@@ -422,6 +436,13 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
 
     def _update_attribute(self, attrid, value):
         self.debug("Updating attribute on Xiaomi cluster %s with %s", attrid, value)
+        if attrid == 0x00F7:
+            parsed = self._parse_aqara_attributes(value)
+            if "0xff01-102" in parsed:
+                self.endpoint.thermostat.update_attribute(
+                    Thermostat.AttributeDefs.local_temperature.id,
+                    parsed["0xff01-102"],
+                )
         if attrid == BATTERY_PERCENTAGE:
             self.endpoint.power.battery_percent_reported(value)
         elif attrid == SYSTEM_MODE:
@@ -430,10 +451,116 @@ class AqaraThermostatSpecificCluster(XiaomiAqaraE1Cluster):
                 ZCL_SYSTEM_MODE, XIAOMI_SYSTEM_MODE_MAP[value]
             )
         super()._update_attribute(attrid, value)
+        valve_cluster = getattr(self.endpoint, "aqara_valve_position", None)
+        if valve_cluster is not None:
+            valve_cluster.recalculate()
 
 
-class AGL001(XiaomiCustomDevice):
+class AqaraValvePositionCluster(LocalDataCluster):
+    """Local cluster exposing computed valve opening percentage for Aqara E1."""
+
+    cluster_id = 0xFBFD
+    ep_attribute = "aqara_valve_position"
+
+    class AttributeDefs(BaseAttributeDefs):
+        """Attribute definitions."""
+
+        valve_position: Final = ZCLAttributeDef(id=0x0000, type=t.uint8_t)
+
+    _VALID_ATTRIBUTES = {AttributeDefs.valve_position.id}
+
+    def _compute_position(self) -> int | None:
+        thermostat = self.endpoint.in_clusters.get(Thermostat.cluster_id)
+        opple = self.endpoint.in_clusters.get(AqaraThermostatSpecificCluster.cluster_id)
+        if thermostat is None:
+            return None
+
+        aqara_mode = opple.get(SYSTEM_MODE) if opple is not None else None
+        sys_mode = thermostat.get(Thermostat.AttributeDefs.system_mode.id)
+        if (aqara_mode is not None and int(aqara_mode) == 0) or (
+            sys_mode is not None and int(sys_mode) == Thermostat.SystemMode.Off
+        ):
+            return 0
+
+        window_open = opple.get(WINDOW_OPEN) if opple is not None else None
+        if window_open is not None and int(window_open) == 1:
+            return 0
+
+        preset = opple.get(PRESET) if opple is not None else None
+        if preset is not None and int(preset) == 3:
+            return 0
+
+        if preset is not None and int(preset) == 2 and opple is not None:
+            away_temp = opple.get(AWAY_PRESET_TEMPERATURE)
+            setpoint = (
+                int(away_temp)
+                if away_temp is not None
+                else thermostat.get(
+                    Thermostat.AttributeDefs.occupied_heating_setpoint.id
+                )
+            )
+        else:
+            setpoint = thermostat.get(
+                Thermostat.AttributeDefs.occupied_heating_setpoint.id
+            )
+
+        local_temp = thermostat.get(Thermostat.AttributeDefs.local_temperature.id)
+        if local_temp is None or setpoint is None:
+            return None
+
+        delta = int(setpoint) - int(local_temp)
+        if delta <= 0:
+            return 0
+        return min(100, round(delta / 400.0 * 100))
+
+    def recalculate(self) -> int | None:
+        pos = self._compute_position()
+        if pos is not None:
+            self._update_attribute(self.AttributeDefs.valve_position.id, pos)
+            thermostat = self.endpoint.in_clusters.get(Thermostat.cluster_id)
+            if thermostat is not None:
+                running = (
+                    Thermostat.RunningState.Heat_State_On
+                    if pos > 0
+                    else Thermostat.RunningState.Idle
+                )
+                thermostat._update_attribute(
+                    Thermostat.AttributeDefs.running_state.id, running
+                )
+        return pos
+
+    def get(self, key: int | str, default=None):
+        try:
+            attr_def = self.find_attribute(key)
+        except KeyError:
+            return default
+        if attr_def.id == self.AttributeDefs.valve_position.id:
+            pos = self._compute_position()
+            if pos is not None:
+                self._attr_cache[attr_def.id] = pos
+                return pos
+        return super().get(key, default)
+
+    async def read_attributes_raw(self, attributes, manufacturer=None, **kwargs):
+        if self.AttributeDefs.valve_position.id in attributes:
+            self.recalculate()
+        return await super().read_attributes_raw(
+            attributes, manufacturer=manufacturer, **kwargs
+        )
+
+
+class AqaraAGL001Device(CustomZigpyDevice):
+    """Aqara E1 Radiator Thermostat v2 device."""
+
+    battery_size = BatterySize.CR2032
+    _find_zcl_cluster = XiaomiCustomDevice._find_zcl_cluster
+
+
+class AGL001(BaseCustomDevice):
     """Aqara E1 Radiator Thermostat (AGL001) Device."""
+
+    battery_size = BatterySize.CR2032
+    _find_zcl_cluster = XiaomiCustomDevice._find_zcl_cluster
 
     signature = {
         # <SimpleDescriptor endpoint=1 profile=260 device_type=769
@@ -482,3 +609,25 @@ class AGL001(XiaomiCustomDevice):
             }
         }
     }
+
+
+(
+    QuirkBuilder(LUMI, "lumi.airrtc.agl001")
+    .device_class(AqaraAGL001Device)
+    .replaces(ThermostatCluster)
+    .replaces(XiaomiPowerConfiguration)
+    .replaces(AqaraThermostatSpecificCluster)
+    .replaces(ThermostatCluster, cluster_type=ClusterType.Client)
+    .replaces(AqaraThermostatSpecificCluster, cluster_type=ClusterType.Client)
+    .adds(Ota.cluster_id, cluster_type=ClusterType.Client)
+    .adds(AqaraValvePositionCluster)
+    .sensor(
+        AqaraValvePositionCluster.AttributeDefs.valve_position.name,
+        AqaraValvePositionCluster.cluster_id,
+        state_class=SensorStateClass.MEASUREMENT,
+        unit=PERCENTAGE,
+        translation_key="estimated_valve_position",
+        fallback_name="Estimated Valve position",
+    )
+    .add_to_registry()
+)

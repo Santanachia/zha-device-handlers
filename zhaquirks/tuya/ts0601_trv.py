@@ -183,6 +183,137 @@ class SiterwellUserInterface(TuyaUserInterfaceCluster):
     _CHILD_LOCK_ATTR = SITERWELL_CHILD_LOCK_ATTR
 
 
+class AppartmeManufCluster(SiterwellManufCluster):
+    """Manufacturer cluster for Appartme APRM-04-001 (_TZE200_04yfvweb)."""
+
+    def _update_attribute(self, attrid, value):
+        super(SiterwellManufCluster, self)._update_attribute(attrid, value)
+        if attrid in self.TEMPERATURE_ATTRS:
+            self.endpoint.device.thermostat_bus.listener_event(
+                "temperature_change",
+                self.TEMPERATURE_ATTRS[attrid],
+                value * 10,
+            )
+            self.endpoint.device.thermostat_bus.listener_event("recalculate_valve")
+        elif attrid == SITERWELL_MODE_ATTR:
+            self.endpoint.device.thermostat_bus.listener_event("mode_change", value)
+            self.endpoint.device.thermostat_bus.listener_event("recalculate_valve")
+        elif attrid == SITERWELL_VALVE_STATE_ATTR:
+            self.endpoint.device.thermostat_bus.listener_event(
+                "native_valve_change", int(value)
+            )
+        elif attrid == SITERWELL_CHILD_LOCK_ATTR:
+            mode = 1 if value else 0
+            self.endpoint.device.ui_bus.listener_event("child_lock_change", mode)
+        elif attrid == SITERWELL_BATTERY_ATTR:
+            self.endpoint.device.battery_bus.listener_event("battery_change", value)
+
+
+class AppartmeThermostat(SiterwellThermostat):
+    """Thermostat cluster with computed valve opening for Appartme APRM-04-001."""
+
+    class AttributeDefs(SiterwellThermostat.AttributeDefs):
+        """Attribute definitions."""
+
+        valve_open_percentage: Final = ZCLAttributeDef(
+            id=0x4004, type=t.uint8_t, is_manufacturer_specific=True
+        )
+
+    _VALID_ATTRIBUTES = {AttributeDefs.valve_open_percentage.id}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._has_native_valve = False
+
+    def native_valve_change(self, value: int) -> None:
+        self._has_native_valve = True
+        pos = max(0, min(100, int(value)))
+        self._update_attribute(self.AttributeDefs.valve_open_percentage.id, pos)
+        self.state_change(pos)
+
+    def _compute_valve_position(self) -> int | None:
+        manuf = self.endpoint.in_clusters.get(AppartmeManufCluster.cluster_id)
+        system_mode = self._attr_cache.get(self.AttributeDefs.system_mode.id)
+        if system_mode is None and manuf is not None:
+            raw_mode = manuf.get(SITERWELL_MODE_ATTR)
+            if raw_mode is not None:
+                system_mode = (
+                    self.SystemMode.Off
+                    if int(raw_mode) == 0
+                    else self.SystemMode.Heat
+                )
+        if system_mode is not None and int(system_mode) == self.SystemMode.Off:
+            return 0
+
+        local_temp = self._attr_cache.get(self.AttributeDefs.local_temperature.id)
+        if local_temp is None and manuf is not None:
+            raw_temp = manuf.get(SITERWELL_TEMPERATURE_ATTR)
+            if raw_temp is not None:
+                local_temp = int(raw_temp) * 10
+
+        setpoint = self._attr_cache.get(
+            self.AttributeDefs.occupied_heating_setpoint.id
+        )
+        if setpoint is None and manuf is not None:
+            raw_target = manuf.get(SITERWELL_TARGET_TEMP_ATTR)
+            if raw_target is not None:
+                setpoint = int(raw_target) * 10
+
+        if local_temp is None or setpoint is None:
+            return None
+
+        delta = int(setpoint) - int(local_temp)
+        if delta <= 0:
+            return 0
+        return min(100, round(delta / 400.0 * 100))
+
+    def recalculate_valve(self) -> int | None:
+        if self._has_native_valve:
+            return self._attr_cache.get(self.AttributeDefs.valve_open_percentage.id)
+        pos = self._compute_valve_position()
+        if pos is not None:
+            self._update_attribute(self.AttributeDefs.valve_open_percentage.id, pos)
+            self.state_change(pos)
+        return pos
+
+    def get(self, key: int | str, default=None):
+        try:
+            attr_def = self.find_attribute(key)
+        except KeyError:
+            return default
+        if (
+            attr_def.id == self.AttributeDefs.valve_open_percentage.id
+            and not self._has_native_valve
+        ):
+            pos = self._compute_valve_position()
+            if pos is not None:
+                self._attr_cache[attr_def.id] = pos
+                return pos
+        return super().get(key, default)
+
+    async def read_attributes_raw(self, attributes, manufacturer=None, **kwargs):
+        if self.AttributeDefs.valve_open_percentage.id in attributes:
+            self.recalculate_valve()
+        return await super().read_attributes_raw(
+            attributes, manufacturer=manufacturer, **kwargs
+        )
+
+    async def write_attributes(self, attributes, **kwargs):
+        res = await super().write_attributes(attributes, **kwargs)
+        self.recalculate_valve()
+        return res
+
+
+class AppartmeDevice(CustomZigpyDevice):
+    """Appartme APRM-04-001 device preserving attribute cache."""
+
+    def __init__(self, *args, **kwargs):
+        self.thermostat_bus = Bus()
+        self.ui_bus = Bus()
+        self.battery_bus = Bus()
+        super().__init__(*args, **kwargs)
+
+
 # info from https://github.com/Koenkk/zigbee-herdsman-converters/blob/master/lib/tuya.js
 # and https://github.com/Koenkk/zigbee-herdsman-converters/blob/master/converters/fromZigbee.js#L2777
 MOES_TARGET_TEMP_ATTR = 0x0202  # target room temp (decidegree)
@@ -1723,7 +1854,6 @@ class SiterwellGS361_Type2(TuyaThermostat):
             ("_TZE200_czk78ptr", "TS0601"),
             ("_TZE200_2cs6g9i7", "TS0601"),  # Brennenstuhl Zigbee Connect 01
             ("_TZE200_lrznf59v", "TS0601"),
-            ("_TZE200_04yfvweb", "TS0601"),  # Appartme APRM-04-001
         ],
         ENDPOINTS: {
             1: {
@@ -1758,6 +1888,27 @@ class SiterwellGS361_Type2(TuyaThermostat):
             }
         }
     }
+
+
+(
+    QuirkBuilder("_TZE200_04yfvweb", "TS0601")
+    .filter(signature_matches(SiterwellGS361_Type2.signature))
+    .device_class(AppartmeDevice)
+    .replaces_endpoint(1, device_type=zha.DeviceType.THERMOSTAT)
+    .replaces(AppartmeManufCluster)
+    .adds(AppartmeThermostat)
+    .adds(SiterwellUserInterface)
+    .adds(TuyaPowerConfigurationCluster2AA)
+    .sensor(
+        AppartmeThermostat.AttributeDefs.valve_open_percentage.name,
+        AppartmeThermostat.cluster_id,
+        state_class=SensorStateClass.MEASUREMENT,
+        unit=PERCENTAGE,
+        translation_key="estimated_valve_position",
+        fallback_name="Estimated Valve position",
+    )
+    .add_to_registry()
+)
 
 
 class MoesHY368_Type1(TuyaThermostat):

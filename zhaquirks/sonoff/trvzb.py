@@ -1,11 +1,17 @@
 """Sonoff TRVZB - Zigbee Thermostatic Radiator Valve."""
 
+from typing import Final
+
 import zigpy.types as t
+from zigpy.zcl.clusters.hvac import Thermostat
 from zigpy.zcl.foundation import BaseAttributeDefs, ZCLAttributeDef
 
+from zhaquirks import LocalDataCluster
 from zhaquirks.builder import (
+    PERCENTAGE,
     NumberDeviceClass,
     QuirkBuilder,
+    SensorStateClass,
     UnitOfTemperature,
     UnitOfTime,
 )
@@ -117,10 +123,145 @@ class CustomSonoffCluster(CustomCluster):
             manufacturer_code=None,
         )
 
+    def _update_attribute(self, attrid, value):
+        super()._update_attribute(attrid, value)
+        valve_cluster = getattr(self.endpoint, "sonoff_valve_position", None)
+        if valve_cluster is not None:
+            valve_cluster.recalculate()
+
+
+class CustomSonoffThermostatCluster(CustomCluster, Thermostat):
+    """Sonoff TRVZB thermostat cluster."""
+
+    def _update_attribute(self, attrid, value):
+        super()._update_attribute(attrid, value)
+        valve_cluster = getattr(self.endpoint, "sonoff_valve_position", None)
+        if valve_cluster is not None:
+            valve_cluster.recalculate()
+
+
+class SonoffValvePositionCluster(LocalDataCluster):
+    """Local cluster exposing computed valve opening percentage."""
+
+    cluster_id = 0xFBFD
+    ep_attribute = "sonoff_valve_position"
+
+    class AttributeDefs(BaseAttributeDefs):
+        """Attribute definitions."""
+
+        valve_position: Final = ZCLAttributeDef(id=0x0000, type=t.uint8_t)
+
+    _VALID_ATTRIBUTES = {AttributeDefs.valve_position.id}
+
+    def _compute_position(self) -> int | None:
+        thermostat = self.endpoint.in_clusters.get(Thermostat.cluster_id)
+        if thermostat is None:
+            return None
+
+        sonoff = self.endpoint.in_clusters.get(CustomSonoffCluster.cluster_id)
+        open_deg = (
+            sonoff.get(CustomSonoffCluster.AttributeDefs.valve_opening_degree.id)
+            if sonoff is not None
+            else None
+        )
+        close_deg = (
+            sonoff.get(CustomSonoffCluster.AttributeDefs.valve_closing_degree.id)
+            if sonoff is not None
+            else None
+        )
+        max_open = max(0, min(100, int(open_deg) if open_deg is not None else 100))
+        closed_pos = max(
+            0, min(100, 100 - (int(close_deg) if close_deg is not None else 100))
+        )
+
+        system_mode = thermostat.get(Thermostat.AttributeDefs.system_mode.id)
+        if system_mode is not None and int(system_mode) == Thermostat.SystemMode.Off:
+            return closed_pos
+
+        running_state = thermostat.get(Thermostat.AttributeDefs.running_state.id)
+        local_temp = thermostat.get(Thermostat.AttributeDefs.local_temperature.id)
+        setpoint = thermostat.get(
+            Thermostat.AttributeDefs.occupied_heating_setpoint.id
+        )
+
+        smart_ctrl = (
+            sonoff.get(CustomSonoffCluster.AttributeDefs.smart_temperature_control.id)
+            if sonoff is not None
+            else None
+        )
+        ctrl_mode = (
+            sonoff.get(CustomSonoffCluster.AttributeDefs.temperature_control_mode.id)
+            if sonoff is not None
+            else None
+        )
+        is_adaptive = bool(
+            (smart_ctrl is not None and (int(smart_ctrl) & 0x02))
+            or (ctrl_mode is not None and int(ctrl_mode) == 2)
+        )
+
+        if running_state is not None:
+            if int(running_state) == 0:
+                return closed_pos
+            if not is_adaptive:
+                return max_open
+            if local_temp is not None and setpoint is not None:
+                delta = int(setpoint) - int(local_temp)
+                if delta <= 0:
+                    return max(closed_pos, min(max_open, 10))
+                ratio = min(1.0, delta / 400.0)
+                return round(closed_pos + ratio * (max_open - closed_pos))
+            return max_open
+
+        if local_temp is not None and setpoint is not None:
+            delta = int(setpoint) - int(local_temp)
+            if delta <= 0:
+                return closed_pos
+            if not is_adaptive:
+                return max_open
+            ratio = min(1.0, delta / 400.0)
+            return round(closed_pos + ratio * (max_open - closed_pos))
+
+        return None
+
+    def recalculate(self) -> int | None:
+        pos = self._compute_position()
+        if pos is not None:
+            self._update_attribute(self.AttributeDefs.valve_position.id, pos)
+        return pos
+
+    def get(self, key: int | str, default=None):
+        try:
+            attr_def = self.find_attribute(key)
+        except KeyError:
+            return default
+        if attr_def.id == self.AttributeDefs.valve_position.id:
+            pos = self._compute_position()
+            if pos is not None:
+                self._attr_cache[attr_def.id] = pos
+                return pos
+        return super().get(key, default)
+
+    async def read_attributes_raw(self, attributes, manufacturer=None, **kwargs):
+        if self.AttributeDefs.valve_position.id in attributes:
+            self.recalculate()
+        return await super().read_attributes_raw(
+            attributes, manufacturer=manufacturer, **kwargs
+        )
+
 
 BASE_TRVZB_QUIRK = (
     QuirkBuilder()
+    .replaces(CustomSonoffThermostatCluster)
     .replaces(CustomSonoffCluster)
+    .adds(SonoffValvePositionCluster)
+    .sensor(
+        SonoffValvePositionCluster.AttributeDefs.valve_position.name,
+        SonoffValvePositionCluster.cluster_id,
+        state_class=SensorStateClass.MEASUREMENT,
+        unit=PERCENTAGE,
+        translation_key="estimated_valve_position",
+        fallback_name="Estimated Valve position",
+    )
     .switch(
         CustomSonoffCluster.AttributeDefs.child_lock.name,
         CustomSonoffCluster.cluster_id,
